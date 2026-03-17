@@ -5,6 +5,7 @@ A Streamlit app for faculty to transform research articles into impact outputs.
 
 import os
 import hmac
+import time
 import streamlit as st
 import anthropic
 import fitz  # PyMuPDF for PDF extraction
@@ -34,13 +35,6 @@ st.markdown("""
         margin-top: -10px;
         margin-bottom: 30px;
     }
-    .output-card {
-        background: #f8f9fa;
-        border-radius: 10px;
-        padding: 15px;
-        margin: 8px 0;
-        border-left: 4px solid #2874A6;
-    }
     .stExpander {
         border: 1px solid #e0e0e0;
         border-radius: 8px;
@@ -48,21 +42,19 @@ st.markdown("""
     div[data-testid="stSidebarContent"] {
         padding-top: 2rem;
     }
-    /* Login page styling */
-    .login-container {
-        max-width: 400px;
-        margin: 100px auto;
-        padding: 40px;
-        text-align: center;
+    .time-estimate {
+        background: #E8F4FD;
+        border-radius: 8px;
+        padding: 12px 16px;
+        margin: 10px 0;
+        border-left: 4px solid #2874A6;
+        font-size: 0.95rem;
     }
 </style>
 """, unsafe_allow_html=True)
 
 
 # ─── Configuration ───
-# API key: loaded from environment variable (set on the server)
-# Password: loaded from environment variable (set on the server)
-# Fallback to Streamlit secrets if available, then to env vars
 def get_config(key: str, default: str = "") -> str:
     """Get config from Streamlit secrets, environment, or default."""
     try:
@@ -72,9 +64,15 @@ def get_config(key: str, default: str = "") -> str:
 
 
 ANTHROPIC_API_KEY = get_config("ANTHROPIC_API_KEY")
-APP_PASSWORD = get_config("APP_PASSWORD", "changeme")  # CHANGE THIS
+APP_PASSWORD = get_config("APP_PASSWORD", "changeme")
 APP_TITLE = get_config("APP_TITLE", "Article to Impact Outputs")
 INSTITUTION_NAME = get_config("INSTITUTION_NAME", "")
+
+# Rate limiting: seconds to wait between API calls
+API_DELAY_SECONDS = int(get_config("API_DELAY_SECONDS", "10"))
+
+# Estimated seconds per output (for time estimate display)
+SECONDS_PER_OUTPUT = 30  # ~15s generation + delay
 
 
 # ─── Password Protection ───
@@ -109,8 +107,6 @@ def check_password() -> bool:
 # ─── Session State ───
 if "generated_outputs" not in st.session_state:
     st.session_state.generated_outputs = {}
-if "article_text" not in st.session_state:
-    st.session_state.article_text = ""
 if "generation_complete" not in st.session_state:
     st.session_state.generation_complete = False
 
@@ -137,6 +133,20 @@ def generate_output(client, output_key: str, article_text: str, authors: str, jo
     )
 
     return message.content[0].text
+
+
+def format_time_estimate(num_outputs: int) -> str:
+    """Return a human-readable time estimate."""
+    total_seconds = num_outputs * SECONDS_PER_OUTPUT
+    minutes = total_seconds / 60
+    if minutes < 1:
+        return "less than 1 minute"
+    elif minutes < 2:
+        return "about 1–2 minutes"
+    else:
+        low = int(minutes)
+        high = low + 1
+        return f"about {low}–{high} minutes"
 
 
 # ─── Password Gate ───
@@ -252,16 +262,16 @@ for i, key in enumerate(output_keys):
             value=True,
         )
 
-# Select/deselect all
-col_a, col_b, _ = st.columns([1, 1, 4])
-with col_a:
-    if st.button("Select All"):
-        st.rerun()
-with col_b:
-    if st.button("Deselect All"):
-        st.rerun()
-
 selected_keys = [k for k, v in selected_outputs.items() if v]
+
+# Show time estimate
+if selected_keys:
+    time_est = format_time_estimate(len(selected_keys))
+    st.markdown(
+        f'<div class="time-estimate">⏱️ Estimated generation time for '
+        f'<strong>{len(selected_keys)} output(s)</strong>: <strong>{time_est}</strong></div>',
+        unsafe_allow_html=True
+    )
 
 # ─── Step 3: Generate ───
 st.markdown("### Step 3: Generate")
@@ -273,25 +283,36 @@ elif not article_text:
 elif not selected_keys:
     st.warning("Select at least one output type.")
 else:
-    estimated_time = len(selected_keys) * 15  # rough estimate
-    st.caption(
-        f"Ready to generate **{len(selected_keys)}** output(s). "
-        f"Estimated time: ~{estimated_time} seconds."
-    )
-
     if st.button("🚀 Generate Outputs", type="primary", use_container_width=True):
         client = anthropic.Anthropic(api_key=api_key)
         st.session_state.generated_outputs = {}
         st.session_state.generation_complete = False
 
         progress_bar = st.progress(0, text="Starting generation...")
+        status_text = st.empty()
+
+        start_time = time.time()
 
         for i, key in enumerate(selected_keys):
             info = OUTPUT_TYPES[key]
+
+            # Time tracking
+            remaining_outputs = len(selected_keys) - i
+            est_remaining = remaining_outputs * SECONDS_PER_OUTPUT
+            est_minutes = max(1, int(est_remaining / 60))
+
             progress_bar.progress(
-                (i) / len(selected_keys),
-                text=f"Generating {info['icon']} {info['label']}..."
+                i / len(selected_keys),
+                text=f"Generating {info['icon']} {info['label']} "
+                     f"({i + 1}/{len(selected_keys)})..."
             )
+            status_text.caption(
+                f"⏱️ Estimated time remaining: ~{est_minutes} min"
+            )
+
+            # ── Rate limiting: wait between calls (skip before first) ──
+            if i > 0:
+                time.sleep(API_DELAY_SECONDS)
 
             try:
                 content = generate_output(client, key, article_text, authors, journal_ref)
@@ -300,6 +321,26 @@ else:
                     "description": info["description"],
                     "content": content,
                 }
+            except anthropic.RateLimitError:
+                # If we hit a rate limit, wait longer and retry once
+                status_text.caption(
+                    f"⏳ Rate limited — waiting 60 seconds before retrying {info['label']}..."
+                )
+                time.sleep(60)
+                try:
+                    content = generate_output(client, key, article_text, authors, journal_ref)
+                    st.session_state.generated_outputs[key] = {
+                        "label": info["label"],
+                        "description": info["description"],
+                        "content": content,
+                    }
+                except Exception as e:
+                    st.error(f"Error generating {info['label']} after retry: {str(e)}")
+                    st.session_state.generated_outputs[key] = {
+                        "label": info["label"],
+                        "description": info["description"],
+                        "content": f"[Generation failed: {str(e)}]",
+                    }
             except Exception as e:
                 st.error(f"Error generating {info['label']}: {str(e)}")
                 st.session_state.generated_outputs[key] = {
@@ -309,7 +350,15 @@ else:
                 }
 
         progress_bar.progress(1.0, text="All outputs generated!")
+        status_text.empty()
         st.session_state.generation_complete = True
+
+        elapsed_total = time.time() - start_time
+        mins = int(elapsed_total / 60)
+        secs = int(elapsed_total % 60)
+        st.success(
+            f"✅ Done! All {len(selected_keys)} outputs generated in {mins}m {secs}s."
+        )
 
 
 # ─── Display Results ───
